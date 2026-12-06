@@ -30,9 +30,9 @@ operational noise buries the signal. This tool keeps it clean.
 DB config via env vars (defaults to unix-socket local peer auth):
   SB_DB_HOST  (default: /var/run/postgresql)
   SB_DB_PORT  (default: 5432)
-  SB_DB_NAME  (default: postgres)
+  SB_DB_NAME  (default: ecosystem_central)
   SB_DB_USER  (default: current user)
-  SB_TABLE    (default: second_brain)
+  SB_TABLE    (default: altair.second_brain)
 
 SuccessBrian deployment (ecosystem_central on k11-alpha):
   SB_DB_HOST=localhost SB_DB_NAME=ecosystem_central SB_DB_USER=successbrian \\
@@ -49,10 +49,10 @@ import psycopg2
 DB = dict(
     host=os.environ.get("SB_DB_HOST", "/var/run/postgresql"),
     port=int(os.environ.get("SB_DB_PORT", "5432")),
-    dbname=os.environ.get("SB_DB_NAME", "postgres"),
+    dbname=os.environ.get("SB_DB_NAME", "ecosystem_central"),
     user=os.environ.get("SB_DB_USER", os.environ.get("USER", "")),
 )
-TABLE = os.environ.get("SB_TABLE", "second_brain")
+TABLE = os.environ.get("SB_TABLE", "altair.second_brain")
 
 
 def _conn():

@@ -19,10 +19,12 @@ Usage:
 """
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import psycopg2
+import psycopg2.extras
+from psycopg2.extras import Json, RealDictCursor
 
 
 DB = dict(
@@ -31,7 +33,26 @@ DB = dict(
     dbname=os.environ.get("SB_DB_NAME", "postgres"),
     user=os.environ.get("SB_DB_USER", os.environ.get("USER", "")),
 )
-TABLE = os.environ.get("SB_TABLE", "second_brain")
+TABLE = os.environ.get("SB_TABLE", "altair.second_brain")
+
+# Live-schema alignment (altair.second_brain, measured 2026-12-06):
+# verification is NOT NULL and expires_at is NOT NULL with no column default,
+# unlike the repo-agnostic schema.sql design where both may be NULL.
+# The ecosystem's maintained writer (tools/second_brain.py) uses '' for
+# verification and a 90-day default expiry; this client mirrors that so it
+# works under its own defaults. Callers wanting a permanent fact pass an
+# explicit far-future expires_at (doctrine filings use 10-year horizons).
+DEFAULT_EXPIRY_DAYS = 90
+
+
+def _live_defaults(verification, expires_at):
+    """Fill the two fields the live table requires but the API makes optional."""
+    if verification is None:
+        verification = ""
+    if expires_at is None:
+        expires_at = datetime.now(timezone.utc) + timedelta(days=DEFAULT_EXPIRY_DAYS)
+    return verification, expires_at
+
 
 # Confidence ordering for sorting results.
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2, "expired": 3, "deleted": 4}
@@ -41,8 +62,12 @@ ACTIVE = {'low', 'medium', 'high'}
 
 
 def _conn():
-    """Open a connection and return a cursor-ready context."""
-    return psycopg2.connect(**DB)  # type: ignore[call-arg]
+    """Open a connection whose cursors yield dict rows.
+
+    The client reads rows dict-style throughout (row["id"], dict(r)),
+    so every cursor must be a RealDictCursor.
+    """
+    return psycopg2.connect(cursor_factory=RealDictCursor, **DB)  # type: ignore[call-arg]
 
 
 def _upsert_updated():
@@ -76,6 +101,7 @@ def insert_fact(
     Returns:
         The new row's id.
     """
+    verification, expires_at = _live_defaults(verification, expires_at)
     try:
         c = _conn()
         cur = c.cursor()
@@ -115,6 +141,13 @@ def upsert_fact(
     update its content, confidence, verification, expires_at, and tags in place
     (created_at is preserved). Returns the row's id (new or existing).
 
+    Implemented as update-then-insert in a single transaction: the live
+    altair.second_brain carries duplicate topics (244 duplicated topics over
+    2,096 rows, measured 2026-12-06) and only a non-unique index on topic,
+    so ON CONFLICT (topic) cannot work. When duplicates exist, the freshest
+    row (greatest updated_at, then id) is the one updated; the other rows
+    are left untouched.
+
     Args:
         topic: Subject of the fact (used for the upsert key).
         content: The fact itself.
@@ -128,30 +161,40 @@ def upsert_fact(
     Returns:
         The row's id (new or existing).
     """
+    verification, expires_at = _live_defaults(verification, expires_at)
     try:
         c = _conn()
         cur = c.cursor()
         cur.execute(
             f"""
-            INSERT INTO {TABLE}
-                (topic, category, content, confidence, source,
-                 verification, expires_at, tags)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (topic) DO UPDATE SET
-                content = EXCLUDED.content,
-                category = EXCLUDED.category,
-                confidence = EXCLUDED.confidence,
-                source = EXCLUDED.source,
-                verification = EXCLUDED.verification,
-                expires_at = EXCLUDED.expires_at,
-                tags = EXCLUDED.tags,
+            UPDATE {TABLE}
+            SET content = %s, category = %s, confidence = %s, source = %s,
+                verification = %s, expires_at = %s, tags = %s,
                 {_upsert_updated()}
+            WHERE id = (
+                SELECT id FROM {TABLE} WHERE topic = %s
+                ORDER BY updated_at DESC, id DESC LIMIT 1
+            )
             RETURNING id
             """,
-            (topic, category, content, confidence, source, verification,
-             expires_at, tags),
+            (content, category, confidence, source, verification,
+             expires_at, tags, topic),
         )
-        row_id = cur.fetchone()["id"]
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(
+                f"""
+                INSERT INTO {TABLE}
+                    (topic, category, content, confidence, source,
+                     verification, expires_at, tags)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (topic, category, content, confidence, source, verification,
+                 expires_at, tags),
+            )
+            row = cur.fetchone()
+        row_id = row["id"]
         c.commit()
         cur.close()
         c.close()
@@ -474,8 +517,8 @@ def count() -> dict:
             """
         )
         result: dict = {}
-        for category, confidence, n in cur.fetchall():
-            result.setdefault(category, {})[confidence] = n
+        for r in cur.fetchall():
+            result.setdefault(r["category"], {})[r["confidence"]] = r["count"]
         cur.close()
         c.close()
         return result
@@ -488,7 +531,7 @@ def count() -> dict:
 # Event audit log — second_brain_events client
 # ---------------------------------------------------------------------------
 
-EVENTS_TABLE = os.environ.get("SB_EVENTS_TABLE", "second_brain_events")
+EVENTS_TABLE = os.environ.get("SB_EVENTS_TABLE", "altair.second_brain_events")
 
 
 def events_append(
@@ -525,7 +568,8 @@ def events_append(
             VALUES (%s, %s, %s, %s, %s)
             RETURNING id
             """,
-            (sb_id, event_type, old_confidence, new_confidence, metadata),
+            (sb_id, event_type, old_confidence, new_confidence,
+             Json(metadata) if metadata is not None else None),
         )
         event_id = cur.fetchone()["id"]
         c.commit()
