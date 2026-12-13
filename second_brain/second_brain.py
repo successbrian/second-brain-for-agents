@@ -45,12 +45,14 @@ TABLE = os.environ.get("SB_TABLE", "altair.second_brain")
 DEFAULT_EXPIRY_DAYS = 90
 
 
-def _live_defaults(verification, expires_at):
-    """Fill the two fields the live table requires but the API makes optional."""
+def _live_defaults(verification, expires_at, category=None):
+    """Fill the two fields the live table requires but the API makes optional.
+    Wisdom-class categories default to a 10-year horizon, not 90 days."""
     if verification is None:
         verification = ""
     if expires_at is None:
-        expires_at = datetime.now(timezone.utc) + timedelta(days=DEFAULT_EXPIRY_DAYS)
+        days = WISDOM_EXPIRY_DAYS if _is_wisdom(category) else DEFAULT_EXPIRY_DAYS
+        expires_at = datetime.now(timezone.utc) + timedelta(days=days)
     return verification, expires_at
 
 
@@ -59,6 +61,54 @@ CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2, "expired": 3, "deleted": 4
 
 # Confidence levels that pass normal reads (everything except expired and deleted).
 ACTIVE = {'low', 'medium', 'high'}
+
+# B68 hazard pair (2026-12-13, sbi-confidence-expiry-hazard-pair): confidence
+# was uncontrolled free text (26 spellings live) so query()/search() silently
+# hid ~550 rows, and no reader enforced expires_at so 2,350 past-expiry rows
+# still served as active. The two fixes land together: normalize confidence
+# on every write, and enforce expiry on every read -- EXCEPT the wisdom class
+# (rulings/lessons/doctrine, Brian 2026-12-06: wisdom is retained permanently
+# and never aged out), which is exempt from expiry and gets a 10-year default
+# horizon on write instead of the 90-day operational default.
+WISDOM_CATEGORY_PATTERN = r"(decision|ruling|doctrine|wisdom|lesson|rule)"
+WISDOM_EXPIRY_DAYS = 3650
+# SQL fragment: row is currently servable (unexpired, or wisdom class).
+SERVABLE = ("(expires_at IS NULL OR expires_at > now() "
+            f"OR category ~* '{WISDOM_CATEGORY_PATTERN}')")
+_CONFIDENCE_ALIASES = {
+    "measured": "high", "verified": "high", "confirmed": "high",
+    "grounded": "high", "design": "medium", "pending": "low",
+}
+
+
+def normalize_confidence(value):
+    """Map any historical confidence spelling onto the controlled set
+    {high, medium, low, expired, deleted}. Unknown values raise, so a new
+    spelling can never be written silently again."""
+    if value is None:
+        return "medium"
+    v = str(value).strip().lower()
+    if v in CONFIDENCE_ORDER:
+        return v
+    if v in _CONFIDENCE_ALIASES:
+        return _CONFIDENCE_ALIASES[v]
+    num = v.rstrip("%")
+    try:
+        n = float(num)
+    except ValueError:
+        raise ValueError(f"unknown confidence spelling: {value!r}") from None
+    if n > 1:  # percent form: 80, 90, 95
+        n = n / 100.0
+    if n >= 0.8:
+        return "high"
+    if n >= 0.5:
+        return "medium"
+    return "low"
+
+
+def _is_wisdom(category):
+    import re
+    return bool(category and re.search(WISDOM_CATEGORY_PATTERN, category, re.I))
 
 
 def _conn():
@@ -101,7 +151,8 @@ def insert_fact(
     Returns:
         The new row's id.
     """
-    verification, expires_at = _live_defaults(verification, expires_at)
+    verification, expires_at = _live_defaults(verification, expires_at, category)
+    confidence = normalize_confidence(confidence)
     try:
         c = _conn()
         cur = c.cursor()
@@ -161,7 +212,8 @@ def upsert_fact(
     Returns:
         The row's id (new or existing).
     """
-    verification, expires_at = _live_defaults(verification, expires_at)
+    verification, expires_at = _live_defaults(verification, expires_at, category)
+    confidence = normalize_confidence(confidence)
     try:
         c = _conn()
         cur = c.cursor()
@@ -226,7 +278,7 @@ def query(
     try:
         c = _conn()
         cur = c.cursor()
-        sql = f"SELECT * FROM {TABLE} WHERE topic = %s AND confidence NOT IN ('expired','deleted')"
+        sql = f"SELECT * FROM {TABLE} WHERE topic = %s AND confidence NOT IN ('expired','deleted') AND {SERVABLE}"
         params: list = [topic]
         if category:
             sql += " AND category = %s"
@@ -272,7 +324,7 @@ def get_recent(hours: int = 24, limit: int = 50) -> list[dict]:
             f"""
             SELECT * FROM {TABLE}
             WHERE updated_at > now() - interval '{hours} hours'
-              AND confidence NOT IN ('expired','deleted')
+              AND confidence NOT IN ('expired','deleted') AND {SERVABLE}
             ORDER BY created_at DESC
             LIMIT %s
             """,
@@ -307,7 +359,7 @@ def query_by_tag(tag: str, limit: int = 50) -> list[dict]:
             f"""
             SELECT * FROM {TABLE}
             WHERE tags @> ARRAY[%s]::text[]
-              AND confidence NOT IN ('expired','deleted')
+              AND confidence NOT IN ('expired','deleted') AND {SERVABLE}
             ORDER BY created_at DESC
             LIMIT %s
             """,
@@ -377,7 +429,7 @@ def get_by_confidence(
     try:
         c = _conn()
         cur = c.cursor()
-        sql = f"SELECT * FROM {TABLE} WHERE confidence = %s AND confidence NOT IN ('expired','deleted')"
+        sql = f"SELECT * FROM {TABLE} WHERE confidence = %s AND confidence NOT IN ('expired','deleted') AND {SERVABLE}"
         params: list = [confidence]
         if category:
             sql += " AND category = %s"
@@ -410,6 +462,7 @@ def update_confidence(
     Returns:
         True if a row was updated, False if not found.
     """
+    new_confidence = normalize_confidence(new_confidence)
     try:
         c = _conn()
         cur = c.cursor()
@@ -467,10 +520,10 @@ def search(
         c = _conn()
         cur = c.cursor()
         if match_field == "content":
-            sql = f"SELECT * FROM {TABLE} WHERE content LIKE %s AND confidence NOT IN ('expired','deleted')"
+            sql = f"SELECT * FROM {TABLE} WHERE content LIKE %s AND confidence NOT IN ('expired','deleted') AND {SERVABLE}"
             params: list = [f"%{pattern}%"]
         else:
-            sql = f"SELECT * FROM {TABLE} WHERE topic ILIKE %s AND confidence NOT IN ('expired','deleted')"
+            sql = f"SELECT * FROM {TABLE} WHERE topic ILIKE %s AND confidence NOT IN ('expired','deleted') AND {SERVABLE}"
             params: list = [f"%{pattern}%"]
         if category:
             sql += " AND category = %s"
@@ -511,7 +564,7 @@ def count() -> dict:
             f"""
             SELECT category, confidence, count(*)::int
             FROM {TABLE}
-            WHERE confidence NOT IN ('expired','deleted')
+            WHERE confidence NOT IN ('expired','deleted') AND {SERVABLE}
             GROUP BY 1, 2
             ORDER BY 1, 2
             """
