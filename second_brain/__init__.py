@@ -13,6 +13,7 @@ from second_brain.second_brain import (
     get_recent,
     hard_delete_event,
     insert_fact,
+    normalize_confidence,
     query,
     query_by_tag,
     search,
@@ -42,6 +43,7 @@ __all__ = [
     "events_append",
     "events_read",
     "events_archive",
+    "normalize_confidence",
 ]
 
 __version__ = "1.1.0"
